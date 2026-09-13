@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import concurrent.futures as cf
 
+import requests
 import rich_click as click
 from rich.progress import Progress
 
@@ -13,6 +14,8 @@ from .core import (
     write_nfcore_sheet,
     write_snakemake_sheet,
 )
+from .postprocess import filter_control_presence
+from .summary import print_terminal_summary, write_html_summary, write_json_summary
 
 from . import __version__
 
@@ -39,7 +42,7 @@ click.rich_click.OPTION_GROUPS = {
         },
         {
             "name": "Output options",
-            "options": ["--outdir", "--nfcore", "--snakemake", "--control-strategy"],
+            "options": ["--outdir", "--nfcore", "--snakemake", "--control-strategy", "--control-presence", "--summary"],
         },
         {
             "name": "Download options",
@@ -144,6 +147,21 @@ def parse_accessions_input(accessions: str) -> tuple[list[str], str]:
               show_default=True,
               help="Samplesheet strategy for multiple controls.")
 
+@click.option("--control-presence",
+              "control_presence",
+              type=click.Choice(["any", "present", "none"], case_sensitive=False),
+              default="any",
+              show_default=True,
+              help=(
+                  "Filter cases by whether ENCODE metadata records a control relationship. "
+                  "'any': keep all (default). "
+                  "'present': keep only cases whose ENCODE metadata contains a linked control experiment. "
+                  "'none': keep only cases with no linked control."
+              ))
+
+@click.option("--summary/--no-summary", default=True,
+              help="Print a terminal summary and write summary.html/summary.json reports (default: enabled).")
+
 @click.version_option(version=__version__, prog_name="ENCODEfetch",
                       message="%(prog)s, version %(version)s")
 
@@ -167,6 +185,8 @@ def main(accessions,
          nfcore, 
          snakemake, 
          control_strategy,
+         control_presence,
+         summary,
          max_retries, 
          chunk_size
          ):
@@ -175,40 +195,52 @@ def main(accessions,
     outdir = Path(outdir); outdir.mkdir(parents=True, exist_ok=True)
 
     
-    if accessions:
-        acc_list, accession_source = parse_accessions_input(accessions)
-        source_label = f"file: {accessions}" if accession_source == "file" else "string"
-        click.echo(f"Parsed {len(acc_list)} accession(s) from {source_label}.")
+    try:
+        if accessions:
+            acc_list, accession_source = parse_accessions_input(accessions)
+            source_label = f"file: {accessions}" if accession_source == "file" else "string"
+            click.echo(f"Parsed {len(acc_list)} accession(s) from {source_label}.")
 
-        df, records = search_accessions(
-            acc_list,
-            file_types=file_types,
-            assembly=assembly,
-            status=status,
-            auth_token=auth_token,
-            progress=progress,
-            threads=threads,
-        )
+            df, records = search_accessions(
+                acc_list,
+                file_types=file_types,
+                assembly=assembly,
+                status=status,
+                auth_token=auth_token,
+                progress=progress,
+                threads=threads,
+            )
 
-    else:
-        df, records = search_experiments(assay_title=assay_title,
-                                         target_labels=list(target_label) if target_label else None,
-                                         organism=organism,
-                                         biosample=biosample,
-                                         file_types=file_types,
-                                         assembly=assembly,
-                                         status=status,
-                                         auth_token=auth_token,
-                                         progress=progress,
-                                         perturbed=perturbed,
-                                         series=series,
-                                         threads=threads)
+        else:
+            df, records = search_experiments(assay_title=assay_title,
+                                             target_labels=list(target_label) if target_label else None,
+                                             organism=organism,
+                                             biosample=biosample,
+                                             file_types=file_types,
+                                             assembly=assembly,
+                                             status=status,
+                                             auth_token=auth_token,
+                                             progress=progress,
+                                             perturbed=perturbed,
+                                             series=series,
+                                             threads=threads)
+    except requests.exceptions.RequestException as e:
+        click.echo(f"Failed to reach ENCODE: {e}", err=True)
+        raise SystemExit(1)
 
     if df.empty:
         click.echo("No files matched your filters.", err=True); return
 
     if "file_format" in df.columns and df["file_format"].astype(str).str.lower().eq("fastq").any():
         df = collapse_fastq_pairs(df)
+
+    if control_presence != "any":
+        df = filter_control_presence(df, control_presence)
+        if df.empty:
+            click.echo(
+                f"No experiments remain after applying --control-presence={control_presence}.", err=True
+            )
+            return
 
     manifest_tsv = outdir / "manifest.tsv"
     meta_jsonl = outdir / "metadata.jsonl"
@@ -218,6 +250,35 @@ def main(accessions,
             f.write(json.dumps(row) + "\n")
     click.echo(f"Wrote manifest: {manifest_tsv}")
     click.echo(f"Wrote metadata: {meta_jsonl}")
+
+    if summary:
+        query_params: dict[str, str] = {}
+        if accessions:
+            query_params["Accessions"] = accessions
+        else:
+            if assay_title:
+                query_params["Assay title"] = assay_title
+            if target_label:
+                query_params["Target label"] = ", ".join(target_label)
+            if organism:
+                query_params["Organism"] = organism
+            if biosample:
+                query_params["Biosample"] = biosample
+            if series:
+                query_params["Series"] = series
+            if perturbed is not None:
+                query_params["Perturbed"] = perturbed
+        query_params["File type"] = ", ".join(sorted(file_types)) if file_types else "any"
+        if assembly:
+            query_params["Assembly"] = assembly
+        query_params["Status"] = status
+        query_params["Control presence"] = control_presence
+
+        html_path = outdir / "summary.html"
+        write_html_summary(df, html_path, query_params=query_params)
+        click.echo(f"Wrote summary HTML: {html_path}")
+        json_path = outdir / "summary.json"
+        write_json_summary(df, json_path, query_params=query_params)
 
     def write_samplesheets():
         if nfcore:
@@ -374,3 +435,6 @@ def main(accessions,
         click.echo(f"Updated manifest with local paths: {outdir / 'manifest.tsv'}")
 
     write_samplesheets()
+
+    if summary:
+        print_terminal_summary(df, query_params=query_params)
